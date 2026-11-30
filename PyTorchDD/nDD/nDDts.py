@@ -1,7 +1,7 @@
 # Copyright (C) 2005-2026, Bin-Guang Ma (mbg@mail.hzau.edu.cn); SPDX-License-Identifier: MIT
 # The Numerical Dual Descriptor Vector class (Tensor form) implemented with PyTorch
 # This program is for the demonstration of methodology and not fully refined.
-# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-8-28 ~ 2026-10-8
+# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-8-28 ~ 2026-11-30
 #
 # Two interchangeable regression schemes are provided:
 #   (a) grad_train + predict_t / t_generate : the m-dimensional model output is fitted directly
@@ -51,7 +51,8 @@ class NumDualDescriptorTS(nn.Module):
     NK_CHUNK = 16384
 
     def __init__(self, vec_dim, rank=1, rank_op='avg', rank_mode='drop',
-                 num_basis=5, mode='linear', user_step=None, device='cuda'):
+                 num_basis=5, mode='linear', user_step=None, device='cuda',
+                 mean_weight='sequence'):
         """
         Initialize the Numerical Dual Descriptor model.
 
@@ -64,6 +65,8 @@ class NumDualDescriptorTS(nn.Module):
             mode (str): 'linear' or 'nonlinear' – window extraction mode
             user_step (int, optional): Step size for nonlinear extraction
             device (str): 'cuda' or 'cpu'
+            mean_weight (str): 'sequence' or 'window' – how the per-sequence
+                representations are combined into mean_t
         """
         super().__init__()
         self.vec_dim = vec_dim
@@ -84,6 +87,10 @@ class NumDualDescriptorTS(nn.Module):
         self.register_buffer('_trained', torch.zeros(1, dtype=torch.bool))
         self.register_buffer('_mean_t', torch.zeros(self.m))
         self.register_buffer('_mean_vector_count', torch.zeros(1, dtype=torch.float64))
+        if mean_weight not in ('sequence', 'window'):
+            raise ValueError("mean_weight must be 'sequence' or 'window', got "
+                             f"{mean_weight!r}")
+        self.mean_weight = mean_weight
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
         # Trainable square linear map applied to each extracted window vector.
@@ -616,24 +623,58 @@ class NumDualDescriptorTS(nn.Module):
                    continued=False, decay_rate=1.0, print_every=10,
                    batch_size=32, checkpoint_file=None, checkpoint_interval=5):
         """
-        Self-training for self-consistency with fully vectorized batch processing:
-        N(k) is pulled towards the transformed window vector M(v) at each position.
+        Self-training by next-window prediction with fully vectorized batch processing.
+
+        Every window is trained to predict the code of the *following* window:
+
+            N(k)  ~  M(v_{k+1})
+
+        so the descriptor learns how the window code evolves along the sequence instead
+        of reproducing its own input. The projection that produces the targets is a copy
+        of M taken once, before training starts, and then held fixed, which keeps the
+        objective a well posed regression: the loss cannot be driven to zero by moving
+        the target, by copying the input, or by shrinking the prediction and the target
+        together. The last window of a sequence has no successor, so a sequence needs at
+        least two windows to contribute.
         Meant to be paired with generate().
         """
+        if not continued:
+            self.reset_parameters()
+
+        # Frozen target projection: the window map M had when training started.
+        target_weight = self.M.weight.detach().clone()
         def step(Nk_flat, flat_vecs, seq_indices, counts, B, batch_indices):
-            """Per-window squared error between N(k) and the transformed window vector."""
-            target_flat = self.M(flat_vecs)                             # [total, m]
-            pos_loss = torch.sum((Nk_flat - target_flat) ** 2, dim=1)   # (total_windows,)
+            """Per-window squared error between N(k) and the frozen code of the next window."""
+            n = flat_vecs.shape[0]
+            next_vecs = torch.empty_like(flat_vecs)
+            next_vecs[:-1] = flat_vecs[1:]
+            next_vecs[-1] = flat_vecs[-1]
+
+            # A window is the last of its sequence when the sequence index changes after it.
+            is_last = torch.zeros(n, dtype=torch.bool, device=self.device)
+            is_last[:-1] = seq_indices[:-1] != seq_indices[1:]
+            is_last[-1] = True
+
+            target_flat = next_vecs @ target_weight.t()                  # [total, m]
+            pos_loss = torch.sum((Nk_flat - target_flat) ** 2, dim=1)    # (total_windows,)
+            pos_loss = pos_loss * (~is_last).to(pos_loss.dtype)
+
             seq_loss_sums = torch.zeros(B, device=self.device)
             seq_loss_sums.scatter_add_(0, seq_indices, pos_loss)
-            return torch.mean(seq_loss_sums / counts), {}
+
+            # Each sequence contributes one pair fewer than the number of its windows.
+            per_seq = seq_loss_sums / torch.clamp(counts - 1, min=1)
+            has_pair = (counts > 1).to(per_seq.dtype)
+            return (per_seq * has_pair).sum() / torch.clamp(has_pair.sum(), min=1), {}
 
         def report(it, avg_loss, current_lr, stats):
             return f"Self-Train Iter {it:3d}: Loss = {avg_loss:.6f}, LR = {current_lr:.6f}"
 
+        # Parameters were already reset above when continued=False, and the targets belong
+        # to the model that produced them, so the engine must not reset again.
         history, _ = self._train(seqs, step, tag='Self-Train', report=report,
                                  max_iters=max_iters, tol=tol,
-                                 learning_rate=learning_rate, continued=continued,
+                                 learning_rate=learning_rate, continued=True,
                                  decay_rate=decay_rate, print_every=print_every,
                                  batch_size=batch_size, checkpoint_file=checkpoint_file,
                                  checkpoint_interval=checkpoint_interval)
@@ -644,8 +685,14 @@ class NumDualDescriptorTS(nn.Module):
         """
         Compute training statistics for reconstruction and generation.
 
-        The mean of N(k) over all windows of all sequences is accumulated in a single
+        The mean of N(k) over all windows of all sequences is computed in a single
         vectorized pass; chunking is handled by NK_CHUNK inside batch_compute_Nk.
+
+        The result is stored in mean_t, which is the target of generate(), so it follows
+        the mean_weight of the model: 'sequence' gives each sequence the same weight,
+        which is the point that minimises the expected squared generation error and
+        matches the weighting of the training objectives, while 'window' gives each
+        window the same weight so that longer sequences dominate.
         """
         extracted_list = []
         for seq in seqs:
@@ -664,8 +711,21 @@ class NumDualDescriptorTS(nn.Module):
         flat_k = (torch.arange(flat_vecs.shape[0], dtype=torch.float32, device=self.device)
                   - torch.repeat_interleave(starts.float(), counts))
         with torch.no_grad():
-            total_t = self.batch_compute_Nk(flat_k, flat_vecs).sum(dim=0)
-        self.mean_t = (total_t / total_window_count).cpu().numpy()
+            Nk = self.batch_compute_Nk(flat_k, flat_vecs)
+            if self.mean_weight == 'sequence':
+                # Every sequence contributes once, through its own mean representation.
+                seq_index = torch.repeat_interleave(
+                    torch.arange(len(counts), device=self.device), counts)
+                per_seq_sums = torch.zeros(len(counts), self.m, device=self.device)
+                per_seq_sums.index_add_(0, seq_index, Nk)
+                per_seq = per_seq_sums / counts.unsqueeze(1).to(Nk.dtype)
+                total_t = per_seq.sum(dim=0)
+                denominator = float(len(counts))
+            else:
+                # Every window contributes once, so longer sequences carry more weight.
+                total_t = Nk.sum(dim=0)
+                denominator = float(total_window_count)
+        self.mean_t = (total_t / denominator).cpu().numpy()
 
     def _save_checkpoint(self, checkpoint_file, iteration, history, optimizer, scheduler,
                          best_loss, extra=None, metrics=None):
@@ -805,43 +865,37 @@ class NumDualDescriptorTS(nn.Module):
             return L - self.rank + 1
         return (L - self.rank) // step + 1
 
-    def _Nk_from_windows(self, k_tensor, windows):
+    def _sequence_representation(self, seq_vectors):
         """
-        Apply rank_op to raw window tensors and evaluate N(k) for each window.
-
-        Args:
-            k_tensor (Tensor): [T] position indices
-            windows (Tensor): [T, rank, vec_dim] raw window tensors
-
-        Returns:
-            N(k) tensor of shape [T, m]
+        Return the mean N(k) over all windows of a vector sequence. This is the
+        sequence-level representation used by all predict_* methods and therefore by all
+        generation methods, so generation optimizes exactly the quantity that prediction
+        reports.
         """
-        applied = self._apply_op(windows)
-        return self.batch_compute_Nk(k_tensor, applied)
+        ex = self.extract_vectors(seq_vectors)
+        if ex.shape[0] == 0:
+            return None
+        k_positions = torch.arange(ex.shape[0], dtype=torch.float32, device=self.device)
+        Nk_batch = self.batch_compute_Nk(k_positions, ex)
+        return Nk_batch.mean(dim=0)
 
-    def _Nk_scorer(self, k_tensor, windows, target_tensor):
-        """Negative squared error between N(k) of each window and a fixed target vector."""
-        Nk = self._Nk_from_windows(k_tensor, windows)
-        return -torch.sum((Nk - target_tensor) ** 2, dim=1)
-
-    def _generate_windows(self, L, scorer, tau=0.0, num_steps=300, opt_lr=0.05):
+    def _generate_windows(self, L, loss_fn, tau=0.0, num_steps=300, opt_lr=0.05):
         """
         Shared generation engine used by all *_generate methods.
 
-        The length-L output vector sequence is produced by gradient-optimizing the
-        T window tensors (shape [T, rank, vec_dim]) so that the score returned by
-        ``scorer(k_tensor, windows)`` is maximized at each window position. The
-        optimized windows are then stitched into a full [L, vec_dim] sequence: each
-        window contributes its rank vectors to positions k*step .. k*step+rank-1,
-        and overlapping positions are averaged across all covering windows.
+        The length-L output vector sequence is produced by optimizing the full sequence
+        tensor (shape [L, vec_dim]) so that the sequence-level loss returned by
+        ``loss_fn(out)`` is minimized. The loss is evaluated by extracting the windows of
+        the sequence, computing N(k) and reducing it to the sequence representation, exactly
+        as the corresponding predict_* method does, so the returned sequence is the object
+        that was actually optimized.
 
         Stochastic sampling is achieved by adding Gaussian noise scaled by tau to the
-        optimized windows, so tau=0 is deterministic and tau>0 yields random variants.
+        optimized sequence, so tau=0 is deterministic and tau>0 yields random variants.
 
         Args:
             L (int): desired sequence length (number of output vectors).
-            scorer (callable): scorer(k_tensor, windows) -> 1-D tensor of scores,
-                one per window; higher is better.
+            loss_fn (callable): loss_fn(out) -> scalar tensor; lower is better.
             tau (float): temperature for stochastic sampling; tau=0 is deterministic.
             num_steps (int): number of gradient steps per generation.
             opt_lr (float): learning rate of the Adam optimizer used for generation.
@@ -861,56 +915,43 @@ class NumDualDescriptorTS(nn.Module):
         if T <= 0:
             return (0.1 * np.random.randn(L, self.vec_dim)).astype(np.float32)
 
-        init = torch.randn(T, self.rank, self.vec_dim, device=self.device) * 0.1
-        v = nn.Parameter(init)
-        opt = torch.optim.Adam([v], lr=opt_lr)
-        k_tensor = torch.arange(T, dtype=torch.float32, device=self.device)
+        init = torch.randn(L, self.vec_dim, device=self.device) * 0.1
+        out = nn.Parameter(init)
+        opt = torch.optim.Adam([out], lr=opt_lr)
 
         for _ in range(num_steps):
             opt.zero_grad()
-            scores = scorer(k_tensor, v)
-            loss = -scores.mean()
+            loss = loss_fn(out)
             loss.backward()
             opt.step()
 
         with torch.no_grad():
-            v_final = v.detach()
+            out_final = out.detach()
             if tau > 0:
-                v_final = v_final + tau * torch.randn_like(v_final)
+                out_final = out_final + tau * torch.randn_like(out_final)
 
-            positions = (torch.arange(T, device=self.device).unsqueeze(1) * step
-                         + torch.arange(self.rank, device=self.device).unsqueeze(0))
-            mask = positions < L
-            flat_positions = positions[mask]
-            flat_v = v_final[mask]
-
-            out = torch.zeros(L, self.vec_dim, device=self.device)
-            cnt = torch.zeros(L, 1, device=self.device)
-            out.index_add_(0, flat_positions, flat_v)
-            cnt.index_add_(0, flat_positions,
-                           torch.ones(flat_positions.shape[0], 1, device=self.device))
-            out = out / cnt.clamp(min=1)
-
-        return out.cpu().numpy()
+        return out_final.cpu().numpy()
 
     def generate(self, L, tau=0.0):
         """
         Generate a length-L vector sequence after self_train.
-        The global training mean_t is used as the reconstruction target for every window
-        position. rank_mode must not be 'pad'.
+        The global training mean_t is used as the reconstruction target for the
+        sequence-level mean N(k). rank_mode must not be 'pad'.
         """
         assert self.trained, "Model must be trained first"
         target_tensor = torch.tensor(self.mean_t, dtype=torch.float32, device=self.device)
 
-        def scorer(k_tensor, windows):
-            return self._Nk_scorer(k_tensor, windows, target_tensor)
+        def loss_fn(out):
+            seq_rep = self._sequence_representation(out)
+            return torch.sum((seq_rep - target_tensor) ** 2)
 
-        return self._generate_windows(L, scorer, tau=tau)
+        return self._generate_windows(L, loss_fn, tau=tau)
 
     def t_generate(self, L, tau=0.0, t=None):
         """
         Generate a length-L vector sequence after grad_train by matching the target
-        vector t. If t is None, the global mean_t is used (equivalent to generate).
+        vector t at the sequence level (mean N(k)). If t is None, the global mean_t is
+        used (equivalent to generate).
         """
         assert self.trained, "Model must be trained first"
         if t is None:
@@ -921,15 +962,17 @@ class NumDualDescriptorTS(nn.Module):
             raise ValueError(f"Target vector must have {self.m} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
 
-        def scorer(k_tensor, windows):
-            return self._Nk_scorer(k_tensor, windows, target_tensor)
+        def loss_fn(out):
+            seq_rep = self._sequence_representation(out)
+            return torch.sum((seq_rep - target_tensor) ** 2)
 
-        return self._generate_windows(L, scorer, tau=tau)
+        return self._generate_windows(L, loss_fn, tau=tau)
 
     def r_generate(self, L, r, tau=0.0):
         """
         Generate a length-L vector sequence after reg_train by matching the target
-        vector r through the regression head. r must have length self.target_dim.
+        vector r through the regression head at the sequence level. r must have length
+        self.target_dim.
         """
         assert self.trained, "Model must be trained first"
         if self.regresser is None:
@@ -940,34 +983,39 @@ class NumDualDescriptorTS(nn.Module):
                 f"Target r must have {self.target_dim} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
 
-        def scorer(k_tensor, windows):
-            Nk = self._Nk_from_windows(k_tensor, windows)
-            preds = self.regresser(Nk)
-            return -torch.sum((preds - target_tensor) ** 2, dim=1)
+        def loss_fn(out):
+            seq_rep = self._sequence_representation(out)
+            pred = self.regresser(seq_rep.unsqueeze(0)).squeeze(0)
+            return torch.sum((pred - target_tensor) ** 2)
 
-        return self._generate_windows(L, scorer, tau=tau)
+        return self._generate_windows(L, loss_fn, tau=tau)
 
     def c_generate(self, L, c, tau=0.0):
         """
         Generate a length-L vector sequence after cls_train for a given class c.
+        The sequence-level classifier logits are optimized so that class c is the most
+        probable one.
         """
         assert self.trained, "Model must be trained first"
         if self.classifier is None:
             raise ValueError("No classifier found; train with cls_train first")
         if not (0 <= c < self.num_classes):
             raise ValueError(f"Class c must be in [0, {self.num_classes}), got {c}")
+        criterion = nn.CrossEntropyLoss()
+        target = torch.tensor([c], dtype=torch.long, device=self.device)
 
-        def scorer(k_tensor, windows):
-            Nk = self._Nk_from_windows(k_tensor, windows)
-            logits = self.classifier(Nk)
-            return logits[:, c]
+        def loss_fn(out):
+            seq_rep = self._sequence_representation(out)
+            logits = self.classifier(seq_rep.unsqueeze(0))
+            return criterion(logits, target)
 
-        return self._generate_windows(L, scorer, tau=tau)
+        return self._generate_windows(L, loss_fn, tau=tau)
 
     def l_generate(self, L, l, tau=0.0):
         """
         Generate a length-L vector sequence after lbl_train for a target multi-label
-        vector l. l must have length self.num_labels.
+        vector l. The sequence-level label probabilities are optimized to match l.
+        l must have length self.num_labels.
         """
         assert self.trained, "Model must be trained first"
         if self.labeller is None:
@@ -977,13 +1025,14 @@ class NumDualDescriptorTS(nn.Module):
             raise ValueError(
                 f"Target l must have {self.num_labels} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
+        criterion = nn.BCEWithLogitsLoss()
 
-        def scorer(k_tensor, windows):
-            Nk = self._Nk_from_windows(k_tensor, windows)
-            probs = torch.sigmoid(self.labeller(Nk))
-            return -torch.sum((probs - target_tensor) ** 2, dim=1)
+        def loss_fn(out):
+            seq_rep = self._sequence_representation(out)
+            logits = self.labeller(seq_rep.unsqueeze(0))
+            return criterion(logits, target_tensor.unsqueeze(0))
 
-        return self._generate_windows(L, scorer, tau=tau)
+        return self._generate_windows(L, loss_fn, tau=tau)
 
     # ---------- persistence ----------
     def save(self, filename):
@@ -1303,7 +1352,7 @@ if __name__ == "__main__":
     self_seqs = make_latent_seqs(20, seed=5)
 
     print("\n" + "-" * 60)
-    print("Self-training for self-consistency")
+    print("Training by next-window prediction")
     print("-" * 60)
     dd_self.self_train(self_seqs, max_iters=MAX_ITERS, tol=1e-10,
                        learning_rate=0.02, decay_rate=0.999,

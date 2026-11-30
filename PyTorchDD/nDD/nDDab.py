@@ -1,7 +1,7 @@
 # Copyright (C) 2005-2026, Bin-Guang Ma (mbg@mail.hzau.edu.cn); SPDX-License-Identifier: MIT
 # The Numerical Dual Descriptor Vector class (AB matrix form) implemented with PyTorch
 # This program is for the demonstration of methodology and not fully refined.
-# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-8-28 ~ 2026-10-9
+# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-8-28 ~ 2026-11-30
 #
 # Two interchangeable regression schemes are provided:
 #   (a) grad_train + predict_t / t_generate : the m-dimensional model output is fitted directly
@@ -52,7 +52,8 @@ class NumDualDescriptorAB(nn.Module):
     NK_CHUNK = 16384
 
     def __init__(self, vec_dim, bas_dim=50, rank=1, rank_op='avg', rank_mode='drop',
-                 mode='linear', user_step=None, device='cuda'):
+                 mode='linear', user_step=None, device='cuda',
+                 mean_weight='sequence'):
         """
         Initialize the Numerical Dual Descriptor model (AB Matrix form).
 
@@ -65,6 +66,8 @@ class NumDualDescriptorAB(nn.Module):
             mode (str): 'linear' or 'nonlinear' – window extraction mode
             user_step (int, optional): Step size for nonlinear extraction
             device (str): 'cuda' or 'cpu'
+            mean_weight (str): 'sequence' or 'window' – how the per-sequence
+                representations are combined into mean_t
         """
         super().__init__()
         self.vec_dim = vec_dim
@@ -85,6 +88,10 @@ class NumDualDescriptorAB(nn.Module):
         self.register_buffer('_trained', torch.zeros(1, dtype=torch.bool))
         self.register_buffer('_mean_t', torch.zeros(self.m))
         self.register_buffer('_mean_vector_count', torch.zeros(1, dtype=torch.float64))
+        if mean_weight not in ('sequence', 'window'):
+            raise ValueError("mean_weight must be 'sequence' or 'window', got "
+                             f"{mean_weight!r}")
+        self.mean_weight = mean_weight
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
         # Trainable square linear map applied to each extracted window vector.
@@ -621,24 +628,58 @@ class NumDualDescriptorAB(nn.Module):
                    continued=False, decay_rate=1.0, print_every=10,
                    batch_size=32, checkpoint_file=None, checkpoint_interval=5):
         """
-        Self-training for self-consistency with fully vectorized batch processing:
-        N(k) is pulled towards the transformed window vector M(v) at each position.
+        Self-training by next-window prediction with fully vectorized batch processing.
+
+        Every window is trained to predict the code of the *following* window:
+
+            N(k)  ~  M(v_{k+1})
+
+        so the descriptor learns how the window code evolves along the sequence instead
+        of reproducing its own input. The projection that produces the targets is a copy
+        of M taken once, before training starts, and then held fixed, which keeps the
+        objective a well posed regression: the loss cannot be driven to zero by moving
+        the target, by copying the input, or by shrinking the prediction and the target
+        together. The last window of a sequence has no successor, so a sequence needs at
+        least two windows to contribute.
         Meant to be paired with generate().
         """
+        if not continued:
+            self.reset_parameters()
+
+        # Frozen target projection: the window map M had when training started.
+        target_weight = self.M.weight.detach().clone()
         def step(Nk_flat, flat_vecs, seq_indices, counts, B, batch_indices):
-            """Per-window squared error between N(k) and the transformed window vector."""
-            target_flat = self.M(flat_vecs)                             # [total, m]
-            pos_loss = torch.sum((Nk_flat - target_flat) ** 2, dim=1)   # (total_windows,)
+            """Per-window squared error between N(k) and the frozen code of the next window."""
+            n = flat_vecs.shape[0]
+            next_vecs = torch.empty_like(flat_vecs)
+            next_vecs[:-1] = flat_vecs[1:]
+            next_vecs[-1] = flat_vecs[-1]
+
+            # A window is the last of its sequence when the sequence index changes after it.
+            is_last = torch.zeros(n, dtype=torch.bool, device=self.device)
+            is_last[:-1] = seq_indices[:-1] != seq_indices[1:]
+            is_last[-1] = True
+
+            target_flat = next_vecs @ target_weight.t()                  # [total, m]
+            pos_loss = torch.sum((Nk_flat - target_flat) ** 2, dim=1)    # (total_windows,)
+            pos_loss = pos_loss * (~is_last).to(pos_loss.dtype)
+
             seq_loss_sums = torch.zeros(B, device=self.device)
             seq_loss_sums.scatter_add_(0, seq_indices, pos_loss)
-            return torch.mean(seq_loss_sums / counts), {}
+
+            # Each sequence contributes one pair fewer than the number of its windows.
+            per_seq = seq_loss_sums / torch.clamp(counts - 1, min=1)
+            has_pair = (counts > 1).to(per_seq.dtype)
+            return (per_seq * has_pair).sum() / torch.clamp(has_pair.sum(), min=1), {}
 
         def report(it, avg_loss, current_lr, stats):
             return f"Self-Train Iter {it:3d}: Loss = {avg_loss:.6f}, LR = {current_lr:.6f}"
 
+        # Parameters were already reset above when continued=False, and the targets belong
+        # to the model that produced them, so the engine must not reset again.
         history, _ = self._train(seqs, step, tag='Self-Train', report=report,
                                  max_iters=max_iters, tol=tol,
-                                 learning_rate=learning_rate, continued=continued,
+                                 learning_rate=learning_rate, continued=True,
                                  decay_rate=decay_rate, print_every=print_every,
                                  batch_size=batch_size, checkpoint_file=checkpoint_file,
                                  checkpoint_interval=checkpoint_interval)
@@ -649,8 +690,14 @@ class NumDualDescriptorAB(nn.Module):
         """
         Compute training statistics for reconstruction and generation.
 
-        The mean of N(k) over all windows of all sequences is accumulated in a single
+        The mean of N(k) over all windows of all sequences is computed in a single
         vectorized pass; chunking is handled by NK_CHUNK inside batch_compute_Nk.
+
+        The result is stored in mean_t, which is the target of generate(), so it follows
+        the mean_weight of the model: 'sequence' gives each sequence the same weight,
+        which is the point that minimises the expected squared generation error and
+        matches the weighting of the training objectives, while 'window' gives each
+        window the same weight so that longer sequences dominate.
         """
         extracted_list = []
         for seq in seqs:
@@ -669,8 +716,21 @@ class NumDualDescriptorAB(nn.Module):
         flat_k = (torch.arange(flat_vecs.shape[0], dtype=torch.float32, device=self.device)
                   - torch.repeat_interleave(starts.float(), counts))
         with torch.no_grad():
-            total_t = self.batch_compute_Nk(flat_k, flat_vecs).sum(dim=0)
-        self.mean_t = (total_t / total_window_count).cpu().numpy()
+            Nk = self.batch_compute_Nk(flat_k, flat_vecs)
+            if self.mean_weight == 'sequence':
+                # Every sequence contributes once, through its own mean representation.
+                seq_index = torch.repeat_interleave(
+                    torch.arange(len(counts), device=self.device), counts)
+                per_seq_sums = torch.zeros(len(counts), self.m, device=self.device)
+                per_seq_sums.index_add_(0, seq_index, Nk)
+                per_seq = per_seq_sums / counts.unsqueeze(1).to(Nk.dtype)
+                total_t = per_seq.sum(dim=0)
+                denominator = float(len(counts))
+            else:
+                # Every window contributes once, so longer sequences carry more weight.
+                total_t = Nk.sum(dim=0)
+                denominator = float(total_window_count)
+        self.mean_t = (total_t / denominator).cpu().numpy()
 
     def _save_checkpoint(self, checkpoint_file, iteration, history, optimizer, scheduler,
                          best_loss, extra=None, metrics=None):
@@ -1296,7 +1356,7 @@ if __name__ == "__main__":
     self_seqs = make_latent_seqs(20, seed=5)
 
     print("\n" + "-" * 60)
-    print("Self-training for self-consistency")
+    print("Training by next-window prediction")
     print("-" * 60)
     dd_self.self_train(self_seqs, max_iters=MAX_ITERS, tol=1e-10,
                        learning_rate=0.02, decay_rate=0.999,
