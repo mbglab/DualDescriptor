@@ -1,7 +1,7 @@
 # Copyright (C) 2005-2026, Bin-Guang Ma (mbg@mail.hzau.edu.cn); SPDX-License-Identifier: MIT
 # The Dual Descriptor Vector class (P Matrix form) implemented with PyTorch
 # This program is for the demonstration of methodology and not fully refined.
-# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-7-29 ~ 2026-10-6
+# Author: Bin-Guang Ma (assisted by DeepSeek); Date: 2025-7-29 ~ 2026-11-30
 #
 # Two interchangeable regression schemes are provided:
 #   (a) grad_train + predict_t / t_generate : the m-dimensional model output is fitted directly
@@ -47,8 +47,18 @@ class DualDescriptorPM(nn.Module):
     # e.g. model.NK_CHUNK = 4096 for a smaller card.
     NK_CHUNK = 16384
 
+    # Byte budget for one chunk of basis work. Together with the model dimension it fixes
+    # how many tokens a chunk may cover, so a large m cannot turn a single chunk into a
+    # huge tensor.
+    NK_CHUNK_BYTES = 128 * 2 ** 20
+
+    # The statistics pass is a one-off sweep, so it uses a tighter budget and keeps
+    # its peak footprint low even for large model dimensions.
+    STATS_CHUNK_BYTES = 32 * 2 ** 20
+
     def __init__(self, charset, rank=1, rank_mode='drop', vec_dim=2,
-                 mode='linear', user_step=None, device='cuda'):
+                 mode='linear', user_step=None, device='cuda',
+                 mean_weight='sequence'):
         """
         Initialize the Dual Descriptor model.
 
@@ -60,6 +70,8 @@ class DualDescriptorPM(nn.Module):
             mode (str): 'linear' or 'nonlinear' – token extraction mode
             user_step (int, optional): Step size for nonlinear extraction
             device (str): 'cuda' or 'cpu'
+            mean_weight (str): 'sequence' or 'token' – how the per-sequence
+                representations are combined into mean_t
         """
         super().__init__()
         self.charset = list(charset)
@@ -75,6 +87,10 @@ class DualDescriptorPM(nn.Module):
         self.register_buffer('_trained', torch.zeros(1, dtype=torch.bool))
         self.register_buffer('_mean_t', torch.zeros(self.m))
         self.register_buffer('_mean_token_count', torch.zeros(1, dtype=torch.float64))
+        if mean_weight not in ('sequence', 'token'):
+            raise ValueError("mean_weight must be 'sequence' or 'token', got "
+                             f"{mean_weight!r}")
+        self.mean_weight = mean_weight
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
         # All possible tokens (k-mers, optionally right-padded with '_')
@@ -217,11 +233,12 @@ class DualDescriptorPM(nn.Module):
             Tensor of N(k) vectors [batch_size, m]
         """
         n = k_tensor.numel()
-        if n <= self.NK_CHUNK:
+        chunk = self._chunk_size()
+        if n <= chunk:
             return self._compute_Nk_chunk(k_tensor, token_indices)
-        return torch.cat([self._compute_Nk_chunk(k_tensor[i:i + self.NK_CHUNK],
-                                                 token_indices[i:i + self.NK_CHUNK])
-                          for i in range(0, n, self.NK_CHUNK)], dim=0)
+        return torch.cat([self._compute_Nk_chunk(k_tensor[i:i + chunk],
+                                                 token_indices[i:i + chunk])
+                          for i in range(0, n, chunk)], dim=0)
 
     def _compute_Nk_chunk(self, k_tensor, token_indices):
         """Compute N(k) for one chunk of tokens (see batch_compute_Nk)."""
@@ -596,37 +613,83 @@ class DualDescriptorPM(nn.Module):
                    continued=False, decay_rate=1.0, print_every=10,
                    batch_size=32, checkpoint_file=None, checkpoint_interval=5):
         """
-        Self-training for self-consistency with fully vectorized batch processing.
+        Self-training by next-token prediction with fully vectorized batch processing.
+
+        Every token position is trained to predict the code of the *following* token:
+
+            N(k)  ~  E(tok_{k+1})
+
+        so the descriptor learns how the token code evolves along the sequence instead of
+        reproducing its own input. The target codes are taken once, before training starts,
+        and then held fixed, which keeps the objective a well posed regression: the loss
+        cannot be driven to zero by moving the target, by copying the input, or by
+        shrinking the prediction and the target together. The last token of a sequence has
+        no successor, so a sequence needs at least two tokens to contribute.
         Meant to be paired with generate().
         """
+        if not continued:
+            self.reset_parameters()
+
+        # Frozen target codes: the embedding each token had when training started.
+        targets = self.embedding.weight.detach().clone()
+
         def step(Nk_flat, flat_ids, seq_indices, counts, B, batch_indices):
-            """Per-token squared error between N(k) and the token embedding."""
-            emb_flat = self.embedding(flat_ids)
-            pos_loss = torch.sum((Nk_flat - emb_flat) ** 2, dim=1)     # (total_tokens,)
+            """Per-token squared error between N(k) and the frozen code of the next token."""
+            n = flat_ids.numel()
+            next_ids = torch.empty_like(flat_ids)
+            next_ids[:-1] = flat_ids[1:]
+            next_ids[-1] = flat_ids[-1]
+
+            # A token is the last of its sequence when the sequence index changes after it.
+            is_last = torch.zeros(n, dtype=torch.bool, device=self.device)
+            is_last[:-1] = seq_indices[:-1] != seq_indices[1:]
+            is_last[-1] = True
+
+            pos_loss = torch.sum((Nk_flat - targets[next_ids]) ** 2, dim=1)   # (total_tokens,)
+            pos_loss = pos_loss * (~is_last).to(pos_loss.dtype)
+
             seq_loss_sums = torch.zeros(B, device=self.device)
             seq_loss_sums.scatter_add_(0, seq_indices, pos_loss)
-            return torch.mean(seq_loss_sums / counts), {}
+
+            # Each sequence contributes one pair fewer than the number of its tokens.
+            per_seq = seq_loss_sums / torch.clamp(counts - 1, min=1)
+            has_pair = (counts > 1).to(per_seq.dtype)
+            return (per_seq * has_pair).sum() / torch.clamp(has_pair.sum(), min=1), {}
 
         def report(it, avg_loss, current_lr, stats):
             return f"Self-Train Iter {it:3d}: Loss = {avg_loss:.6f}, LR = {current_lr:.6f}"
 
+        # Parameters were already reset above when continued=False, and the targets belong to
+        # the model that produced them, so the engine must not reset again.
         history, _ = self._train(seqs, step, tag='Self-Train', report=report, max_iters=max_iters, tol=tol,
-                                 learning_rate=learning_rate, continued=continued,
+                                 learning_rate=learning_rate, continued=True,
                                  decay_rate=decay_rate, print_every=print_every,
                                  batch_size=batch_size, checkpoint_file=checkpoint_file,
                                  checkpoint_interval=checkpoint_interval)
         return history
 
     # ---------- statistics & checkpoints ----------
+    def _chunk_size(self, budget_bytes=None):
+        """Tokens that one basis chunk may cover for this model dimension and budget."""
+        if budget_bytes is None:
+            budget_bytes = self.NK_CHUNK_BYTES
+        per_token = 4 * self.m * self.m * max(1, getattr(self, 'o', 1))
+        return max(1, min(self.NK_CHUNK, int(budget_bytes // per_token)))
+
     def _compute_training_statistics(self, seqs):
         """
         Compute training statistics for reconstruction and generation.
 
-        The mean of N(k) over all tokens of all sequences is accumulated in a single
-        vectorized pass; chunking is handled by NK_CHUNK inside batch_compute_Nk.
+        The mean of N(k) over all tokens of all sequences is computed one group of
+        sequences at a time. Both the basis chunk and the partial result are bounded by the
+        byte budget of the model, so the pass costs the same memory whatever the size of
+        the training set.
 
-        Memory scales with the total number of tokens in seqs; batch_compute_Nk bounds
-        only the intermediate phi tensor.
+        The result is stored in mean_t, which is the target of generate(), so it follows
+        the mean_weight of the model: 'sequence' gives each sequence the same weight,
+        which is the point that minimises the expected squared generation error and
+        matches the weighting of the training objectives, while 'token' gives each token
+        the same weight so that longer sequences dominate.
         """
         token_index_list = []
         for seq in seqs:
@@ -638,15 +701,45 @@ class DualDescriptorPM(nn.Module):
         if total_token_count == 0:
             self.mean_t = np.zeros(self.m)
             return
-        counts = torch.tensor([len(ids) for ids in token_index_list],
-                              dtype=torch.long, device=self.device)
-        flat_ids = torch.cat(token_index_list)
-        starts = torch.cumsum(counts, dim=0) - counts
-        flat_k = (torch.arange(flat_ids.numel(), dtype=torch.float32, device=self.device)
-                  - torch.repeat_interleave(starts.float(), counts))
+
+        chunk = self._chunk_size(self.STATS_CHUNK_BYTES)
+        total_t = torch.zeros(self.m, device=self.device)
+        seq_mean_total = torch.zeros(self.m, device=self.device)
+        sequence_count = 0
         with torch.no_grad():
-            total_t = self.batch_compute_Nk(flat_k, flat_ids).sum(dim=0)
-        self.mean_t = (total_t / total_token_count).cpu().numpy()
+            start = 0
+            while start < len(token_index_list):
+                stop, group_size = start, 0
+                while stop < len(token_index_list):
+                    size = len(token_index_list[stop])
+                    if group_size and group_size + size > chunk:
+                        break
+                    group_size += size
+                    stop += 1
+                group = token_index_list[start:stop]
+                counts = torch.tensor([len(ids) for ids in group],
+                                      dtype=torch.long, device=self.device)
+                flat_ids = torch.cat(group)
+                starts = torch.cumsum(counts, dim=0) - counts
+                flat_k = (torch.arange(flat_ids.numel(), dtype=torch.float32,
+                                       device=self.device)
+                          - torch.repeat_interleave(starts.float(), counts))
+                Nk = self.batch_compute_Nk(flat_k, flat_ids)
+                total_t += Nk.sum(dim=0)
+                if self.mean_weight == 'sequence':
+                    # Every sequence contributes once, through its own mean representation.
+                    seq_index = torch.repeat_interleave(
+                        torch.arange(len(group), device=self.device), counts)
+                    sums = torch.zeros(len(group), self.m, device=self.device)
+                    sums.index_add_(0, seq_index, Nk)
+                    per_seq = sums / counts.unsqueeze(1).to(Nk.dtype)
+                    seq_mean_total += per_seq.sum(dim=0)
+                    sequence_count += len(group)
+                start = stop
+        if self.mean_weight == 'sequence':
+            self.mean_t = (seq_mean_total / sequence_count).cpu().numpy()
+        else:
+            self.mean_t = (total_t / total_token_count).cpu().numpy()
 
     def _save_checkpoint(self, checkpoint_file, iteration, history, optimizer, scheduler,
                          best_loss, extra=None, metrics=None):
@@ -809,9 +902,11 @@ class DualDescriptorPM(nn.Module):
 
         Args:
             L (int): desired sequence length.
-            scorer (callable): scorer(k, cand_indices) -> 1-D tensor of scores,
-                one per candidate token; higher is better. Usually derived from
-                a squared-error criterion between N(k) and a target.
+            scorer (callable): scorer(rep) -> 1-D tensor of scores, one per candidate
+                token; higher is better. ``rep`` is the mean of N(j) over the tokens
+                placed so far including the candidate, i.e. the sequence representation
+                reported by predict_t, so the greedy choice follows the same objective
+                as prediction.
             tau (float): temperature for stochastic sampling; tau=0 is deterministic
                 (argmax); tau>0 samples from softmax(scores / tau).
 
@@ -832,6 +927,8 @@ class DualDescriptorPM(nn.Module):
             return ''.join(random.choices(self.charset, k=L))
 
         chars = [None] * L
+        n_sum = torch.zeros(self.m, device=self.device)
+        placed = 0
 
         with torch.no_grad():
             for k in range(T):
@@ -855,17 +952,22 @@ class DualDescriptorPM(nn.Module):
 
                 cand_indices = torch.tensor([self.token_to_idx[tok] for tok in candidates],
                                             device=self.device)
-                scores = scorer(k, cand_indices)
+                k_tensor = torch.full((len(candidates),), float(k), dtype=torch.float32,
+                                      device=self.device)
+                Nk = self.batch_compute_Nk(k_tensor, cand_indices)   # [candidates, m]
+                placed += 1
+                rep = (n_sum.unsqueeze(0) + Nk) / placed             # [candidates, m]
+                scores = scorer(rep)
 
                 if tau == 0:
-                    best_idx = torch.argmax(scores).item()
-                    chosen_tok = candidates[best_idx]
+                    chosen_idx = int(torch.argmax(scores).item())
                 else:
                     # Numerical stability: subtract the max before softmax.
                     adj = scores - scores.max()
                     probs = torch.softmax(adj / tau, dim=0).detach().cpu().numpy()
                     chosen_idx = random.choices(range(len(candidates)), weights=probs, k=1)[0]
-                    chosen_tok = candidates[chosen_idx]
+                chosen_tok = candidates[chosen_idx]
+                n_sum = n_sum + Nk[chosen_idx]
 
                 for i, ch in enumerate(chosen_tok):
                     pos = start + i
@@ -878,13 +980,6 @@ class DualDescriptorPM(nn.Module):
                 chars[i] = random.choice(self.charset)
 
         return ''.join(chars)
-
-    def _Nk_scorer(self, k, cand_indices, target_tensor):
-        """Return negative squared error between N(k) and a fixed target vector."""
-        k_tensor = torch.full((cand_indices.numel(),), float(k),
-                              dtype=torch.float32, device=self.device)
-        Nk = self.batch_compute_Nk(k_tensor, cand_indices)
-        return -torch.sum((Nk - target_tensor) ** 2, dim=1)
 
     def generate(self, L, tau=0.0):
         """
@@ -904,8 +999,8 @@ class DualDescriptorPM(nn.Module):
         assert self.trained, "Model must be trained first"
         target_tensor = torch.tensor(self.mean_t, dtype=torch.float32, device=self.device)
 
-        def scorer(k, cand_indices):
-            return self._Nk_scorer(k, cand_indices, target_tensor)
+        def scorer(rep):
+            return -torch.sum((rep - target_tensor) ** 2, dim=1)
 
         return self._generate_sequence(L, scorer, tau=tau)
 
@@ -934,8 +1029,8 @@ class DualDescriptorPM(nn.Module):
             raise ValueError(f"Target vector must have {self.m} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
 
-        def scorer(k, cand_indices):
-            return self._Nk_scorer(k, cand_indices, target_tensor)
+        def scorer(rep):
+            return -torch.sum((rep - target_tensor) ** 2, dim=1)
 
         return self._generate_sequence(L, scorer, tau=tau)
 
@@ -965,11 +1060,8 @@ class DualDescriptorPM(nn.Module):
                 f"Target r must have {self.target_dim} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
 
-        def scorer(k, cand_indices):
-            k_tensor = torch.full((cand_indices.numel(),), float(k),
-                                  dtype=torch.float32, device=self.device)
-            Nk = self.batch_compute_Nk(k_tensor, cand_indices)
-            preds = self.regresser(Nk)
+        def scorer(rep):
+            preds = self.regresser(rep)
             return -torch.sum((preds - target_tensor) ** 2, dim=1)
 
         return self._generate_sequence(L, scorer, tau=tau)
@@ -995,12 +1087,8 @@ class DualDescriptorPM(nn.Module):
         if not (0 <= c < self.num_classes):
             raise ValueError(f"Class c must be in [0, {self.num_classes}), got {c}")
 
-        def scorer(k, cand_indices):
-            k_tensor = torch.full((cand_indices.numel(),), float(k),
-                                  dtype=torch.float32, device=self.device)
-            Nk = self.batch_compute_Nk(k_tensor, cand_indices)
-            logits = self.classifier(Nk)
-            return logits[:, c]
+        def scorer(rep):
+            return self.classifier(rep)[:, c]
 
         return self._generate_sequence(L, scorer, tau=tau)
 
@@ -1029,12 +1117,9 @@ class DualDescriptorPM(nn.Module):
                 f"Target l must have {self.num_labels} elements, got {target.size}")
         target_tensor = torch.tensor(target, dtype=torch.float32, device=self.device)
 
-        def scorer(k, cand_indices):
-            k_tensor = torch.full((cand_indices.numel(),), float(k),
-                                  dtype=torch.float32, device=self.device)
-            Nk = self.batch_compute_Nk(k_tensor, cand_indices)
-            probs = torch.sigmoid(self.labeller(Nk))
-            return -torch.sum((probs - target_tensor) ** 2, dim=1)
+        def scorer(rep):
+            return -torch.sum((torch.sigmoid(self.labeller(rep))
+                               - target_tensor) ** 2, dim=1)
 
         return self._generate_sequence(L, scorer, tau=tau)
 
@@ -1398,7 +1483,7 @@ if __name__ == "__main__":
         L = random.randint(200, 300)
         self_seqs.append(''.join(random.choices(charset, k=L)))
 
-    print("\nTraining for self-consistency:")
+    print("\nTraining by next-token prediction:")
     dd_self.self_train(self_seqs, max_iters=50, tol=1e-8, learning_rate=0.01, batch_size=1024)
 
     print("\nGenerated sequences from model (generate method):")
